@@ -203,6 +203,49 @@ async function respond(chatId, text, forcedAgent) {
   return { ...result, agent: agentName };
 }
 
+// ---------- 4b. Learning facts from normal conversation ----------
+// When you say things like "my name is ..." or "I prefer short emails", one cheap AI call
+// pulls out the lasting fact and saves it. Only YOUR chat messages are used, never email text.
+const MEMORY_CUES =
+  /\b(remember( that)?|keep in mind|my name is|call me|from now on|i prefer|i always|i never|i live in|i work (at|as|for)|my (birthday|tone|style|boss|manager|company|job|address) (is|are))\b/i;
+const SECRET_WORDS = /\b(password|passcode|otp|pin|card number|cvv|iban|secret|token)\b/i;
+
+async function learnFacts(text) {
+  if (text.length > 300 || !MEMORY_CUES.test(text)) return [];
+  const r = await askAI(
+    [
+      {
+        role: "system",
+        content:
+          "You extract lasting facts and preferences that the OWNER states about themselves. " +
+          'Reply with ONLY a JSON array like [{"key":"name","value":"Kelvin"}]. Use short lowercase keys. ' +
+          "Include only durable facts or standing preferences (name, tone, job, location, habits). " +
+          "Do NOT include reminders, one-off tasks, questions, or secrets such as passwords, PINs or card numbers. " +
+          "If there is nothing to save, reply []",
+      },
+      { role: "user", content: text },
+    ],
+    "light"
+  );
+  let facts;
+  try {
+    facts = JSON.parse(r.text.replace(/```json|```/g, "").trim());
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(facts)) return [];
+  const saved = [];
+  for (const f of facts.slice(0, 3)) {
+    const key = String(f?.key || "").trim().toLowerCase().slice(0, 60);
+    const value = String(f?.value || "").trim().slice(0, 300);
+    if (!key || !value || SECRET_WORDS.test(`${key} ${value}`)) continue;
+    await sb(`memory?agent=is.null&key=eq.${enc(key)}`, { method: "DELETE" });
+    await sb("memory", { method: "POST", body: [{ agent: null, key, value }] });
+    saved.push({ key, value });
+  }
+  return saved;
+}
+
 // ---------- 5. Commands ----------
 const HELP = `Hi! I'm your assistant. Just talk to me normally and I'll pick the right specialist.
 
@@ -214,6 +257,7 @@ Commands:
 /remember key = value  - save a fact about you
 /forget key
 /memory  - show what I remember
+/gmail  - connect (or reconnect) Gmail
 /inbox  - check Gmail now
 /agents  - list my specialists
 /clear  - forget this conversation`;
@@ -254,9 +298,18 @@ async function handleCommand(chatId, text) {
       return { reply: `Forgot: ${arg}` };
     }
 
+    case "/gmail":
+      if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) return { reply: "First add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Render." };
+      return {
+        reply:
+          "Tap to connect Gmail (read-only). Google will warn that the app is unverified: choose Advanced, then Go to systemcalljarvis.\n\n" +
+          makeAuthLink() +
+          "\n\n(This link works once and expires in 15 minutes.)",
+      };
+
     case "/inbox": {
       const r = await checkMail();
-      if (r.configured === false) return { reply: "Gmail isn't connected yet. Open " + PUBLIC_URL + "/auth/google to connect it." };
+      if (r.configured === false) return { reply: "Gmail isn't connected yet. Send /gmail to connect it." };
       if (r.busy) return { reply: "I'm already checking your inbox, try again in a minute." };
       if (r.error) return { reply: "I couldn't check Gmail: " + r.error };
       return { reply: `Checked your inbox: ${r.notified} email(s) need your attention, ${r.skipped} skipped (automated or no reply needed).` };
@@ -330,6 +383,19 @@ async function handleUpdate(update) {
     const r = await respond(chatId, text, forced);
     const footer = SHOW_PROVIDER && r.provider ? `\n\n[${r.agent} via ${r.provider}]` : "";
     await send(chatId, r.text + footer);
+
+    if (!forced) {
+      const learned = await learnFacts(text).catch((e) => {
+        console.error("learn failed:", e.message);
+        return [];
+      });
+      if (learned.length) {
+        await send(
+          chatId,
+          "Saved to memory:\n" + learned.map((f) => `- ${f.key}: ${f.value}`).join("\n") + "\nUndo with /forget <key>."
+        );
+      }
+    }
   } catch (err) {
     console.error("respond failed:", err.message);
     await send(chatId, "Sorry, I couldn't get an answer right now. Please try again in a minute.");
@@ -340,11 +406,11 @@ async function handleUpdate(update) {
 const { GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN } = process.env;
 const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "https://systemcalljarvis.onrender.com").replace(/\/+$/, "");
 const REDIRECT_URI = `${PUBLIC_URL}/auth/callback`;
-// Permissions we ask for at sign-in. Override with GOOGLE_SCOPES (space-separated) if needed,
-// e.g. set it to just the first one if Google rejects the second.
-const GOOGLE_SCOPES =
-  process.env.GOOGLE_SCOPES ||
-  "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.drafts.create";
+// Permissions we ask for at sign-in: read-only by default (the bot cannot change or send anything).
+// Later, to also allow saving drafts, set GOOGLE_SCOPES in Render (space-separated) to:
+// https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.drafts.create
+// and sign in again at /auth/google.
+const GOOGLE_SCOPES = process.env.GOOGLE_SCOPES || "https://www.googleapis.com/auth/gmail.readonly";
 const GMAIL_QUERY = process.env.GMAIL_QUERY || "in:inbox category:primary is:unread newer_than:1d";
 const GMAIL_MAX_PER_CHECK = Number(process.env.GMAIL_MAX_PER_CHECK) || 3; // AI calls per check
 const GMAIL_POLL_MINUTES = Number(process.env.GMAIL_POLL_MINUTES) || 5;
@@ -359,20 +425,72 @@ async function googleToken(params) {
     signal: AbortSignal.timeout(15000),
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(`Google sign-in: ${data.error || res.status} ${data.error_description || ""}`.trim());
+  if (!res.ok) {
+    const e = new Error(`Google sign-in: ${data.error || res.status} ${data.error_description || ""}`.trim());
+    e.code = data.error;
+    throw e;
+  }
   return data;
+}
+
+// The refresh token lives in Supabase (table "secrets"), with the Render setting as a fallback.
+let refreshTokenCache = null;
+
+async function getRefreshToken() {
+  if (refreshTokenCache) return refreshTokenCache;
+  try {
+    const rows = await sb("secrets?select=value&name=eq.google_refresh_token");
+    if (rows.length) {
+      refreshTokenCache = rows[0].value;
+      return refreshTokenCache;
+    }
+  } catch (e) {
+    console.error("could not read secrets table:", e.message);
+  }
+  return GOOGLE_REFRESH_TOKEN || null;
+}
+
+async function saveRefreshToken(token) {
+  await sb("secrets?name=eq.google_refresh_token", { method: "DELETE" });
+  await sb("secrets", { method: "POST", body: [{ name: "google_refresh_token", value: token }] });
+  refreshTokenCache = token;
+  accessToken = { value: null, expires: 0 };
 }
 
 async function getAccessToken() {
   if (accessToken.value && accessToken.expires > Date.now() + 60000) return accessToken.value;
+  const refresh = await getRefreshToken();
+  if (!refresh) {
+    const e = new Error("Gmail is not connected yet");
+    e.code = "not_connected";
+    throw e;
+  }
   const d = await googleToken({
     client_id: GOOGLE_CLIENT_ID,
     client_secret: GOOGLE_CLIENT_SECRET,
-    refresh_token: GOOGLE_REFRESH_TOKEN,
+    refresh_token: refresh,
     grant_type: "refresh_token",
   });
   accessToken = { value: d.access_token, expires: Date.now() + d.expires_in * 1000 };
   return accessToken.value;
+}
+
+// One-tap sign-in links. Each link works once and expires, so only you (via Telegram) can start a sign-in.
+const authNonces = new Map();
+function makeAuthLink() {
+  const nonce = crypto.randomBytes(16).toString("hex");
+  authNonces.set(nonce, Date.now() + 15 * 60 * 1000);
+  return `${PUBLIC_URL}/auth/google?k=${nonce}`;
+}
+
+let lastReauthAlert = 0;
+async function alertReauth() {
+  if (Date.now() - lastReauthAlert < 6 * 3600 * 1000) return; // at most one alert per 6 hours
+  lastReauthAlert = Date.now();
+  await send(
+    OWNER_CHAT_ID,
+    "Gmail needs you to sign in again (Google ended the connection).\nTap this link, approve, and I'll carry on:\n" + makeAuthLink()
+  ).catch(() => {});
 }
 
 async function gmail(path) {
@@ -436,7 +554,8 @@ async function triageEmail({ from, subject, body }) {
 let mailBusy = false;
 
 async function checkMail() {
-  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET || !GOOGLE_REFRESH_TOKEN || !OWNER_CHAT_ID) return { configured: false };
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET || !OWNER_CHAT_ID) return { configured: false };
+  if (!(await getRefreshToken())) return { configured: false };
   if (mailBusy) return { busy: true };
   mailBusy = true;
   let handled = 0; // AI calls used
@@ -484,6 +603,7 @@ async function checkMail() {
     return { handled, notified, skipped };
   } catch (err) {
     console.error("mail check failed:", err.message);
+    if (err.code === "invalid_grant") await alertReauth();
     return { error: err.message };
   } finally {
     mailBusy = false;
@@ -491,11 +611,11 @@ async function checkMail() {
 }
 
 function startMailWatcher() {
-  if (!GOOGLE_REFRESH_TOKEN) {
-    console.log("Gmail not connected yet (no GOOGLE_REFRESH_TOKEN).");
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+    console.log("Gmail not set up yet (no GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET).");
     return;
   }
-  console.log(`Gmail watcher on: checking every ${GMAIL_POLL_MINUTES} min`);
+  console.log(`Gmail watcher on: every ${GMAIL_POLL_MINUTES} min (idle until you connect Gmail with /gmail)`);
   const run = () => checkMail();
   setTimeout(run, 20000);
   setInterval(run, GMAIL_POLL_MINUTES * 60 * 1000);
@@ -504,11 +624,17 @@ function startMailWatcher() {
 // One-time Google sign-in, so you can get your refresh token without any tools on your PC.
 const oauthStates = new Map();
 
-function authStart(res) {
+function authStart(u, res) {
   if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
     res.writeHead(200, { "Content-Type": "text/plain" });
-    return res.end("First add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Render, then reload this page.");
+    return res.end("First add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Render.");
   }
+  const nonce = u.searchParams.get("k");
+  if (!nonce || (authNonces.get(nonce) || 0) < Date.now()) {
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    return res.end("This sign-in link is not valid or has expired. Send /gmail to the bot to get a fresh one.");
+  }
+  authNonces.delete(nonce);
   const state = crypto.randomBytes(16).toString("hex");
   oauthStates.set(state, Date.now() + 10 * 60 * 1000);
   const url =
@@ -545,11 +671,19 @@ async function authCallback(u, res) {
   if (!d.refresh_token) {
     return res.end("<p>Google did not return a refresh token. Remove this app at myaccount.google.com/permissions and try again.</p>");
   }
-  res.end(
-    `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;max-width:640px;margin:40px auto;padding:0 16px;line-height:1.6">` +
-      `<h2>Gmail connected</h2><p>Copy this value into Render as <b>GOOGLE_REFRESH_TOKEN</b>, then close this page. Treat it like a password and never share it.</p>` +
-      `<pre style="white-space:pre-wrap;word-break:break-all;background:#eee;padding:12px">${d.refresh_token}</pre></body>`
-  );
+  try {
+    await saveRefreshToken(d.refresh_token);
+    send(OWNER_CHAT_ID, "Gmail connected. Send /inbox to test it.").catch(() => {});
+    return res.end("<p style='font-family:system-ui;font-size:18px'>Gmail connected. You can close this page and go back to Telegram.</p>");
+  } catch (err) {
+    // The secrets table is missing: show the token so it can be pasted into Render instead.
+    console.error("could not save token:", err.message);
+    return res.end(
+      `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;max-width:640px;margin:40px auto;padding:0 16px;line-height:1.6">` +
+        `<h2>Almost there</h2><p>I could not save the token automatically (run the "secrets" SQL in Supabase). For now, copy this into Render as <b>GOOGLE_REFRESH_TOKEN</b>. Treat it like a password.</p>` +
+        `<pre style="white-space:pre-wrap;word-break:break-all;background:#eee;padding:12px">${d.refresh_token}</pre></body>`
+    );
+  }
 }
 
 async function poll() {
@@ -601,7 +735,7 @@ http
   .createServer(async (req, res) => {
     const u = new URL(req.url || "/", "http://localhost");
     try {
-      if (u.pathname === "/auth/google") return authStart(res);
+      if (u.pathname === "/auth/google") return authStart(u, res);
       if (u.pathname === "/auth/callback") return await authCallback(u, res);
     } catch (err) {
       console.error("web error:", err.message);
